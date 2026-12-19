@@ -1,0 +1,123 @@
+name: Publish syspulse to Nexus
+
+on:
+  push:
+    branches: [release]
+    paths:
+      - main.go
+      - nexus-public.asc
+      - .github/workflows/publish-deb.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-syspulse
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/release'
+    runs-on: self-hosted
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.21.13'
+          cache: false
+
+      - name: Build | Linux amd64
+        run: |
+          set -euo pipefail
+          grep -qx -- '-----BEGIN PGP PUBLIC KEY BLOCK-----' nexus-public.asc
+          mkdir -p build
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o build/syspulse main.go
+          version=$(./build/syspulse --version | awk '$1 == "syspulse" {print $2}')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "DEB=dist/syspulse_${version}_amd64.deb" >> "$GITHUB_ENV"
+          ./build/syspulse --version
+
+      - name: Package | Build and inspect .deb
+        run: |
+          set -euo pipefail
+          root="build/syspulse_${VERSION}"
+          mkdir -p "$root/DEBIAN" "$root/usr/bin" dist
+          install -m 0755 build/syspulse "$root/usr/bin/syspulse"
+          cat > "$root/DEBIAN/control" <<CONTROL
+          Package: syspulse
+          Version: $VERSION
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: DevOps Team <devops@example.com>
+          Depends: libc6 (>= 2.17)
+          Description: Lightweight CLI tool for a system health snapshot
+           Reads /proc and reports uptime, load average and memory info.
+          CONTROL
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          dpkg-deb --build --root-owner-group "$root" "$DEB"
+          dpkg -I "$DEB"
+          dpkg -c "$DEB"
+          test "$(dpkg-deb -f "$DEB" Version)" = "$VERSION"
+
+      - name: Publish | Upload to Nexus APT
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${NEXUS_HOST:?Missing NEXUS_HOST}" "${NEXUS_USER:?Missing NEXUS_USER}" "${NEXUS_PASSWORD:?Missing NEXUS_PASSWORD}"
+          curl --noproxy '*' --fail --silent --show-error --max-time 120 \
+            --user "$NEXUS_USER:$NEXUS_PASSWORD" \
+            -H 'Content-Type: multipart/form-data' --data-binary "@$DEB" \
+            --write-out 'Nexus HTTP %{response_code}\n' \
+            "http://$NEXUS_HOST:8081/repository/syspulse/"
+
+      - name: Verify | Install from signed APT repository on Ubuntu 22.04
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+        run: |
+          set -euo pipefail
+          # Nexus доступен на loopback хоста. В контейнер передаём только открытый ключ.
+          chmod 644 nexus-public.asc
+          export EXPECTED_SHA=$(sha256sum build/syspulse | cut -d' ' -f1)
+          docker run --rm -i --network host -e NEXUS_HOST -e VERSION -e EXPECTED_SHA \
+            -v "$PWD/nexus-public.asc:/usr/share/keyrings/syspulse.asc:ro" \
+            ubuntu:22.04 bash -seuo pipefail <<'UBUNTU'
+          echo "deb [signed-by=/usr/share/keyrings/syspulse.asc] http://$NEXUS_HOST:8081/repository/syspulse/ stable main" > /etc/apt/sources.list.d/syspulse.list
+          # Проверяем только Nexus, чтобы результат не зависел от зеркал Ubuntu.
+          apt_opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/syspulse.list -o Dir::Etc::sourceparts=-)
+          for attempt in {1..12}; do
+            if apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update &&
+               apt-cache "${apt_opts[@]}" show "syspulse=$VERSION" >/dev/null 2>&1; then
+              break
+            fi
+            if (( attempt == 12 )); then echo "Package missing from Nexus index"; exit 1; fi
+            sleep 5
+          done
+          apt-get "${apt_opts[@]}" install -y --no-install-recommends "syspulse=$VERSION"
+          dpkg -s syspulse | grep -E '^(Package|Version|Architecture|Status):'
+          echo "$EXPECTED_SHA  /usr/bin/syspulse" | sha256sum -c -
+          syspulse --version
+          test "$(syspulse --version)" = "syspulse $VERSION"
+          syspulse
+          UBUNTU
+
+      - name: Save .deb as artifact
+        if: always() && hashFiles('dist/*.deb') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: syspulse-deb
+          path: dist/*.deb
+          retention-days: 7
+          overwrite: true
