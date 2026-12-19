@@ -114,6 +114,9 @@ jobs:
       - name: Save .deb as artifact
         if: always() && hashFiles('dist/*.deb') != ''
         uses: actions/upload-artifact@v7
+        env:
+          HTTPS_PROXY: http://127.0.0.1:10809
+          HTTP_PROXY: http://127.0.0.1:10809
         with:
           name: syspulse-deb
           path: dist/*.deb
